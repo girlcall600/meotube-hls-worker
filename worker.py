@@ -3,24 +3,32 @@ import os
 import sys
 import json
 import uuid
-import shutil
 import subprocess
 import tempfile
-from pathlib import Path
 
-import requests
+from pathlib import Path
+from datetime import datetime, timezone
+from urllib.parse import urlsplit, unquote
+
 from supabase import create_client
 
-
-EXPECTED_TEST_VIDEO_ID = "780fed85-9849-4a57-bd83-425bc79bafae"
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get(
     "SUPABASE_SERVICE_ROLE_KEY", ""
 ).strip()
 
-VIDEO_BUCKET = os.environ.get("VIDEO_BUCKET", "MeoTube-videos").strip()
-TEST_VIDEO_ID = os.environ.get("TEST_VIDEO_ID", "").strip()
+VIDEO_BUCKET = os.environ.get(
+    "VIDEO_BUCKET", "MeoTube-videos"
+).strip()
+
+MAX_VIDEOS_PER_RUN = int(
+    os.environ.get("MAX_VIDEOS_PER_RUN", "5")
+)
+
+RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
+RUN_ATTEMPT = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+
 
 RENDITIONS = [
     {"height": 1080, "width": 1920, "bitrate": "5000k"},
@@ -29,21 +37,18 @@ RENDITIONS = [
     {"height": 360, "width": 640, "bitrate": "800k"},
 ]
 
-RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
-RUN_ATTEMPT = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-
 
 def require_environment():
     if not SUPABASE_URL:
         raise RuntimeError("SUPABASE_URL is missing.")
 
     if not SUPABASE_SERVICE_ROLE_KEY:
-        raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is missing.")
-
-    if TEST_VIDEO_ID != EXPECTED_TEST_VIDEO_ID:
         raise RuntimeError(
-            "TEST_VIDEO_ID does not match the approved test video."
+            "SUPABASE_SERVICE_ROLE_KEY is missing."
         )
+
+    if MAX_VIDEOS_PER_RUN < 1:
+        raise RuntimeError("MAX_VIDEOS_PER_RUN must be at least 1.")
 
 
 def run_command(command):
@@ -65,35 +70,32 @@ def run_command(command):
     return result.stdout
 
 
-def get_video(supabase):
+def get_queued_videos(supabase):
     result = (
         supabase.table("videos")
         .select(
             "id,user_id,title,video_url,is_short,status,"
             "moderation_status,copyright_status,hls_status"
         )
-        .eq("id", EXPECTED_TEST_VIDEO_ID)
         .eq("hls_status", "queued")
         .eq("is_short", False)
         .eq("status", "approved")
         .eq("moderation_status", "clear")
         .eq("copyright_status", "clear")
-        .limit(1)
+        .limit(20)
         .execute()
     )
 
-    if not result.data:
-        raise RuntimeError(
-            "The exact test video is not eligible or is not queued."
-        )
-
-    return result.data[0]
+    return result.data or []
 
 
 def claim_video(supabase, video_id):
     result = (
         supabase.table("videos")
-        .update({"hls_status": "processing", "hls_error": None})
+        .update({
+            "hls_status": "processing",
+            "hls_error": None,
+        })
         .eq("id", video_id)
         .eq("hls_status", "queued")
         .eq("is_short", False)
@@ -103,29 +105,56 @@ def claim_video(supabase, video_id):
         .execute()
     )
 
-    if not result.data:
-        raise RuntimeError("Could not claim the queued test video.")
+    return bool(result.data)
+
+
+def get_next_video(supabase):
+    videos = get_queued_videos(supabase)
+
+    for video in videos:
+        video_id = video.get("id")
+
+        if not video_id:
+            continue
+
+        if claim_video(supabase, video_id):
+            print(
+                f"Claimed video: {video_id} - "
+                f"{video.get('title', '')}"
+            )
+            return video
+
+    return None
 
 
 def download_source(supabase, video_url, destination):
     if not video_url:
         raise RuntimeError("Source video URL is missing.")
 
-    source_path = video_url
+    source_path = str(video_url).strip()
 
-    if source_path.startswith("http://") or source_path.startswith("https://"):
+    if source_path.startswith(("http://", "https://")):
+        parsed = urlsplit(source_path)
+
         marker = f"/storage/v1/object/{VIDEO_BUCKET}/"
 
-        if marker not in source_path:
+        if marker not in parsed.path:
             raise RuntimeError(
                 "Source URL is not from the expected private bucket."
             )
 
-        source_path = source_path.split(marker, 1)[1].split("?", 1)[0]
+        source_path = parsed.path.split(marker, 1)[1]
 
-    source_path = source_path.lstrip("/")
+    source_path = unquote(source_path).lstrip("/")
 
-    response = supabase.storage.from_(VIDEO_BUCKET).download(source_path)
+    if not source_path:
+        raise RuntimeError("Source storage path is empty.")
+
+    response = (
+        supabase.storage
+        .from_(VIDEO_BUCKET)
+        .download(source_path)
+    )
 
     if not response:
         raise RuntimeError("Source video download returned no data.")
@@ -191,12 +220,17 @@ def encode_hls(source, output_dir, renditions):
             "-i", str(source),
             "-map", "0:v:0",
             "-map", "0:a:0?",
-            "-vf", f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease",
+            "-vf",
+            (
+                f"scale=w={width}:h={height}:"
+                "force_original_aspect_ratio=decrease"
+            ),
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-b:v", bitrate,
             "-maxrate", bitrate,
-            "-bufsize", str(int(bitrate[:-1]) * 2) + "k",
+            "-bufsize",
+            str(int(bitrate[:-1]) * 2) + "k",
             "-c:a", "aac",
             "-b:a", "128k",
             "-ac", "2",
@@ -208,21 +242,49 @@ def encode_hls(source, output_dir, renditions):
         ])
 
         if not output_file.exists():
-            raise RuntimeError(f"Missing playlist: {output_file.name}")
+            raise RuntimeError(
+                f"Missing playlist: {output_file.name}"
+            )
 
-        playlist_text = output_file.read_text(encoding="utf-8")
+        playlist_text = output_file.read_text(
+            encoding="utf-8"
+        )
 
         if "#EXTM3U" not in playlist_text:
-            raise RuntimeError(f"Invalid playlist: {output_file.name}")
+            raise RuntimeError(
+                f"Invalid playlist: {output_file.name}"
+            )
 
         if "#EXTINF:" not in playlist_text:
-            raise RuntimeError(f"Playlist has no media segments: {output_file.name}")
+            raise RuntimeError(
+                f"Playlist has no media segments: {output_file.name}"
+            )
+
+        segments = [
+            line.strip()
+            for line in playlist_text.splitlines()
+            if line.strip().endswith(".ts")
+        ]
+
+        if not segments:
+            raise RuntimeError(
+                f"No TS segments found: {output_file.name}"
+            )
+
+        for segment in segments:
+            if not (output_dir / segment).is_file():
+                raise RuntimeError(
+                    f"Missing segment: {segment}"
+                )
 
     create_master_playlist(output_dir, renditions)
 
 
 def create_master_playlist(output_dir, renditions):
-    lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+    ]
 
     for rendition in renditions:
         height = rendition["height"]
@@ -232,10 +294,15 @@ def create_master_playlist(output_dir, renditions):
             f"#EXT-X-STREAM-INF:BANDWIDTH={bitrate},"
             f"RESOLUTION={rendition['width']}x{height}"
         )
+
         lines.append(f"{height}p.m3u8")
 
     master = output_dir / "master.m3u8"
-    master.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    master.write_text(
+        "\n".join(lines) + "\n",
+        encoding="utf-8",
+    )
 
 
 def upload_hls(supabase, output_dir, storage_folder):
@@ -245,7 +312,10 @@ def upload_hls(supabase, output_dir, storage_folder):
         if not file_path.is_file():
             continue
 
-        relative_path = f"{storage_folder}/{file_path.name}"
+        relative_path = (
+            f"{storage_folder}/{file_path.name}"
+        )
+
         content_type = (
             "application/vnd.apple.mpegurl"
             if file_path.suffix == ".m3u8"
@@ -272,26 +342,41 @@ def upload_hls(supabase, output_dir, storage_folder):
 
 def verify_uploads(supabase, uploaded_files):
     for path in uploaded_files:
-        downloaded = supabase.storage.from_(VIDEO_BUCKET).download(path)
+        downloaded = (
+            supabase.storage
+            .from_(VIDEO_BUCKET)
+            .download(path)
+        )
 
         if not downloaded:
-            raise RuntimeError(f"Could not verify uploaded file: {path}")
+            raise RuntimeError(
+                f"Could not verify uploaded file: {path}"
+            )
 
         if path.endswith(".m3u8"):
-            text_content = downloaded.decode("utf-8", errors="replace")
+            text_content = downloaded.decode(
+                "utf-8",
+                errors="replace",
+            )
 
             if "#EXTM3U" not in text_content:
-                raise RuntimeError(f"Uploaded playlist is invalid: {path}")
+                raise RuntimeError(
+                    f"Uploaded playlist is invalid: {path}"
+                )
 
 
 def mark_ready(supabase, video_id, master_path):
+    processed_at = datetime.now(
+        timezone.utc
+    ).isoformat()
+
     result = (
         supabase.table("videos")
         .update({
             "hls_status": "ready",
             "hls_master_path": master_path,
             "hls_error": None,
-            "hls_processed_at": "now()",
+            "hls_processed_at": processed_at,
         })
         .eq("id", video_id)
         .eq("hls_status", "processing")
@@ -299,14 +384,16 @@ def mark_ready(supabase, video_id, master_path):
     )
 
     if not result.data:
-        raise RuntimeError("Could not mark the video as ready.")
+        raise RuntimeError(
+            "Could not mark the video as ready."
+        )
 
 
 def mark_failed(supabase, video_id, error):
     message = str(error)[:2000]
 
     try:
-        (
+        result = (
             supabase.table("videos")
             .update({
                 "hls_status": "failed",
@@ -316,25 +403,30 @@ def mark_failed(supabase, video_id, error):
             .eq("hls_status", "processing")
             .execute()
         )
+
+        if not result.data:
+            print(
+                f"WARNING: Could not update failed status "
+                f"for {video_id}"
+            )
+
     except Exception as update_error:
-        print(f"Could not update failure status: {update_error}")
+        print(
+            f"Could not update failure status: {update_error}"
+        )
 
 
-def main():
-    require_environment()
-
-    supabase = create_client(
-        SUPABASE_URL,
-        SUPABASE_SERVICE_ROLE_KEY,
-    )
-
-    video = get_video(supabase)
+def process_video(supabase, video):
     video_id = video["id"]
 
-    claim_video(supabase, video_id)
+    print(f"Starting HLS processing: {video_id}")
+    print(f"Title: {video.get('title', '')}")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="meotube-hls-") as temp:
+        with tempfile.TemporaryDirectory(
+            prefix="meotube-hls-"
+        ) as temp:
+
             work_dir = Path(temp)
             source = work_dir / "source.mp4"
             output_dir = work_dir / "hls"
@@ -346,7 +438,10 @@ def main():
             )
 
             _, source_height = probe_video(source)
-            renditions = select_renditions(source_height)
+
+            renditions = select_renditions(
+                source_height
+            )
 
             encode_hls(
                 source,
@@ -355,7 +450,8 @@ def main():
             )
 
             unique_folder = (
-                f"hls/{video_id}/test-{RUN_ID}-{RUN_ATTEMPT}-"
+                f"hls/{video_id}/"
+                f"run-{RUN_ID}-{RUN_ATTEMPT}-"
                 f"{uuid.uuid4().hex[:8]}"
             )
 
@@ -370,7 +466,9 @@ def main():
                 uploaded_files,
             )
 
-            master_path = f"{unique_folder}/master.m3u8"
+            master_path = (
+                f"{unique_folder}/master.m3u8"
+            )
 
             mark_ready(
                 supabase,
@@ -378,19 +476,77 @@ def main():
                 master_path,
             )
 
-            print("HLS TEST SUCCESS")
+            print("HLS PROCESSING SUCCESS")
             print(f"Video ID: {video_id}")
-            print(f"Master playlist: {master_path}")
-            print(f"Uploaded files: {len(uploaded_files)}")
+            print(f"Master: {master_path}")
+            print(
+                f"Uploaded files: {len(uploaded_files)}"
+            )
+
+            return True
 
     except Exception as error:
-        mark_failed(supabase, video_id, error)
-        raise
+        print(
+            f"HLS PROCESSING FAILED for {video_id}: {error}",
+            file=sys.stderr,
+        )
+
+        mark_failed(
+            supabase,
+            video_id,
+            error,
+        )
+
+        return False
+
+
+def main():
+    require_environment()
+
+    supabase = create_client(
+        SUPABASE_URL,
+        SUPABASE_SERVICE_ROLE_KEY,
+    )
+
+    processed = 0
+    successful = 0
+    failed = 0
+
+    print("MeoTube automatic HLS worker started.")
+    print(
+        f"Maximum videos in this run: "
+        f"{MAX_VIDEOS_PER_RUN}"
+    )
+
+    while processed < MAX_VIDEOS_PER_RUN:
+        video = get_next_video(supabase)
+
+        if video is None:
+            print("No more eligible queued videos.")
+            break
+
+        processed += 1
+
+        if process_video(supabase, video):
+            successful += 1
+        else:
+            failed += 1
+
+    print("================================")
+    print("HLS WORKER RUN COMPLETED")
+    print(f"Processed: {processed}")
+    print(f"Successful: {successful}")
+    print(f"Failed: {failed}")
+    print("================================")
 
 
 if __name__ == "__main__":
     try:
         main()
+
     except Exception as error:
-        print(f"WORKER FAILED: {error}", file=sys.stderr)
+        print(
+            f"WORKER FAILED: {error}",
+            file=sys.stderr,
+        )
         sys.exit(1)
