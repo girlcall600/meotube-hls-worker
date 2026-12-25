@@ -1,15 +1,17 @@
 
-name: MeoTube HLS Test Worker
+name: MeoTube HLS Auto Worker
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
 
 concurrency:
-  group: meotube-hls-test-worker
+  group: meotube-hls-auto-worker
   cancel-in-progress: false
 
 jobs:
-  process-test-video:
+  process-queued-videos:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -35,10 +37,9 @@ jobs:
       - name: Check worker syntax
         run: python -m py_compile worker.py
 
-      - name: Run restricted HLS test worker
+      - name: Run automatic HLS queue worker
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           VIDEO_BUCKET: MeoTube-videos
-          TEST_VIDEO_ID: 3f6650ba-b16d-49b9-bf0a-1471113a128a
         run: python worker.py
