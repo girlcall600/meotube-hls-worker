@@ -13,7 +13,7 @@ import requests
 
 
 # --------------------------------------------------
-# MeoTube HLS Worker configuration
+# MeoTube HLS Worker - Restricted Test Mode
 # --------------------------------------------------
 
 SUPABASE_URL = os.environ.get(
@@ -30,6 +30,10 @@ SUPABASE_KEY = (
 BUCKET = os.environ.get("VIDEO_BUCKET", "MeoTube-videos")
 VIDEOS_TABLE = "videos"
 
+# This worker is intentionally restricted to this one test video.
+EXPECTED_TEST_VIDEO_ID = "3f6650ba-b16d-49b9-bf0a-1471113a128a"
+TEST_VIDEO_ID = os.environ.get("TEST_VIDEO_ID", "").strip()
+
 if not SUPABASE_KEY:
     raise RuntimeError(
         "Missing GitHub Secret: SUPABASE_SERVICE_ROLE_KEY"
@@ -38,11 +42,25 @@ if not SUPABASE_KEY:
 if not SUPABASE_URL:
     raise RuntimeError("Missing SUPABASE_URL")
 
+if TEST_VIDEO_ID != EXPECTED_TEST_VIDEO_ID:
+    raise RuntimeError(
+        "Safety stop: TEST_VIDEO_ID is missing or does not match "
+        "the approved test video. No videos were processed."
+    )
+
+if not re.fullmatch(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    TEST_VIDEO_ID,
+):
+    raise RuntimeError("TEST_VIDEO_ID is not a valid UUID.")
+
 API = f"{SUPABASE_URL}/rest/v1"
 STORAGE = f"{SUPABASE_URL}/storage/v1"
 
 HEADERS = {
     "apikey": SUPABASE_KEY,
+    "Authorization": f"Bearer {SUPABASE_KEY}",
 }
 
 DB_HEADERS = {
@@ -51,15 +69,39 @@ DB_HEADERS = {
 }
 
 PROFILES = [
-    {"height": 360, "bitrate": "800k", "maxrate": "900k", "bufsize": "1200k", "bandwidth": 1000000},
-    {"height": 480, "bitrate": "1400k", "maxrate": "1600k", "bufsize": "2400k", "bandwidth": 1800000},
-    {"height": 720, "bitrate": "2800k", "maxrate": "3200k", "bufsize": "4800k", "bandwidth": 3500000},
-    {"height": 1080, "bitrate": "5000k", "maxrate": "5500k", "bufsize": "7500k", "bandwidth": 6000000},
+    {
+        "height": 360,
+        "bitrate": "800k",
+        "maxrate": "900k",
+        "bufsize": "1200k",
+        "bandwidth": 1000000,
+    },
+    {
+        "height": 480,
+        "bitrate": "1400k",
+        "maxrate": "1600k",
+        "bufsize": "2400k",
+        "bandwidth": 1800000,
+    },
+    {
+        "height": 720,
+        "bitrate": "2800k",
+        "maxrate": "3200k",
+        "bufsize": "4800k",
+        "bandwidth": 3500000,
+    },
+    {
+        "height": 1080,
+        "bitrate": "5000k",
+        "maxrate": "5500k",
+        "bufsize": "7500k",
+        "bandwidth": 6000000,
+    },
 ]
 
 
 def log(message):
-    print(f"[MeoTube HLS] {message}", flush=True)
+    print(f"[MeoTube HLS TEST] {message}", flush=True)
 
 
 def check_tools():
@@ -93,45 +135,73 @@ def update_video(video_id, values):
     if not response.ok:
         raise RuntimeError(
             f"Database update failed ({response.status_code}): "
-            f"{response.text}"
+            f"{response.text[:2000]}"
         )
 
 
-def get_queued_videos():
-    log("Checking Supabase for queued non-Shorts videos...")
+def get_queued_test_video():
+    log("Checking only the approved test video...")
 
     response = requests.get(
         db_url(),
         headers=HEADERS,
         params={
-            "select": "id,title,video_url",
+            "select": (
+                "id,title,video_url,hls_status,is_short,"
+                "status,moderation_status,copyright_status"
+            ),
+            "id": f"eq.{TEST_VIDEO_ID}",
             "hls_status": "eq.queued",
             "is_short": "eq.false",
-            "limit": "10",
-            "order": "created_at.asc",
+            "status": "eq.approved",
+            "moderation_status": "eq.clear",
+            "copyright_status": "eq.clear",
+            "limit": "1",
         },
         timeout=60,
     )
 
-    log(f"Queue request HTTP status: {response.status_code}")
-
     if not response.ok:
         raise RuntimeError(
-            f"Queue request failed ({response.status_code}): "
-            f"{response.text}"
+            f"Test video query failed ({response.status_code}): "
+            f"{response.text[:2000]}"
         )
 
     videos = response.json()
 
-    log(f"Queued videos found: {len(videos)}")
-    return videos
+    if not videos:
+        log(
+            "Test video is not queued and approved. "
+            "No video was changed or processed."
+        )
+        return None
+
+    video = videos[0]
+
+    if video.get("id") != EXPECTED_TEST_VIDEO_ID:
+        raise RuntimeError("Safety stop: unexpected video ID.")
+
+    if video.get("is_short") is not False:
+        raise RuntimeError("Safety stop: Shorts are not supported.")
+
+    if video.get("status") != "approved":
+        raise RuntimeError("Safety stop: video is not approved.")
+
+    if video.get("moderation_status") != "clear":
+        raise RuntimeError("Safety stop: moderation is not clear.")
+
+    if video.get("copyright_status") != "clear":
+        raise RuntimeError("Safety stop: copyright status is not clear.")
+
+    log("The exact approved test video is queued.")
+    return video
 
 
 def claim_video(video_id):
-    """
-    Atomically claim a queued video.
-    Only one worker can change queued -> processing.
-    """
+    """Atomically claim only the approved test video."""
+
+    if video_id != EXPECTED_TEST_VIDEO_ID:
+        raise RuntimeError("Safety stop: refusing an unknown video ID.")
 
     response = requests.patch(
         db_url(),
@@ -140,9 +210,12 @@ def claim_video(video_id):
             "Prefer": "return=representation",
         },
         params={
-            "id": f"eq.{video_id}",
+            "id": f"eq.{EXPECTED_TEST_VIDEO_ID}",
             "hls_status": "eq.queued",
             "is_short": "eq.false",
+            "status": "eq.approved",
+            "moderation_status": "eq.clear",
+            "copyright_status": "eq.clear",
         },
         json={
             "hls_status": "processing",
@@ -153,8 +226,8 @@ def claim_video(video_id):
 
     if not response.ok:
         raise RuntimeError(
-            f"Could not claim video ({response.status_code}): "
-            f"{response.text}"
+            f"Could not claim test video ({response.status_code}): "
+            f"{response.text[:2000]}"
         )
 
     rows = response.json()
@@ -162,18 +235,22 @@ def claim_video(video_id):
 
 
 def get_storage_object_path(video_url):
-    """
-    Accepts either a bare Storage object path or a Supabase
-    Storage URL. Returns the object path inside the bucket.
-    """
+    """Resolve a source object path inside the configured bucket."""
 
     value = str(video_url or "").strip()
 
     if not value:
         raise RuntimeError("The video_url field is empty.")
 
-    if value.startswith("http://") or value.startswith("https://"):
+    if value.startswith(("http://", "https://")):
         parsed = urlparse(value)
+        configured_host = urlparse(SUPABASE_URL).netloc
+
+        if parsed.netloc != configured_host:
+            raise RuntimeError(
+                "Safety stop: source URL is not from this Supabase project."
+            )
+
         path = unquote(parsed.path)
 
         patterns = [
@@ -185,23 +262,35 @@ def get_storage_object_path(video_url):
 
         for marker in patterns:
             if marker in path:
-                return path.split(marker, 1)[1].lstrip("/")
+                object_path = path.split(marker, 1)[1].lstrip("/")
+                if not object_path or ".." in Path(object_path).parts:
+                    raise RuntimeError("Invalid source Storage path.")
+                return object_path
 
         raise RuntimeError(
             "The video URL does not point to the configured "
             f"Storage bucket: {BUCKET}"
         )
 
-    return unquote(value).lstrip("/")
+    object_path = unquote(value).lstrip("/")
+
+    if object_path.startswith(f"{BUCKET}/"):
+        object_path = object_path[len(BUCKET) + 1:]
+
+    if not object_path or ".." in Path(object_path).parts:
+        raise RuntimeError("Invalid source Storage path.")
+
+    return object_path
 
 
 def download_original(video_url, destination):
     object_path = get_storage_object_path(video_url)
     encoded_path = quote(object_path, safe="/")
-
     url = f"{STORAGE}/object/{BUCKET}/{encoded_path}"
 
-    log(f"Downloading original video: {object_path}")
+    log("Downloading the test video's source file...")
+
+    total = 0
 
     with requests.get(
         url,
@@ -213,13 +302,13 @@ def download_original(video_url, destination):
         if not response.ok:
             raise RuntimeError(
                 f"Original video download failed "
-                f"({response.status_code}): {response.text}"
+                f"({response.status_code}): {response.text[:1000]}"
             )
 
-        total = 0
-
         with open(destination, "wb") as output:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
+            for chunk in response.iter_content(
+                chunk_size=1024 * 1024
+            ):
                 if chunk:
                     output.write(chunk)
                     total += len(chunk)
@@ -227,7 +316,7 @@ def download_original(video_url, destination):
     if total == 0:
         raise RuntimeError("Downloaded video file is empty.")
 
-    log(f"Download complete: {total / (1024 * 1024):.2f} MB")
+    log(f"Source download complete: {total / (1024 * 1024):.2f} MB")
 
 
 def probe_video(video_file):
@@ -249,44 +338,64 @@ def probe_video(video_file):
 
     if result.returncode != 0:
         raise RuntimeError(
-            f"FFprobe failed: {result.stderr[-3000:]}"
+            f"FFprobe failed: {result.stderr[-2000:]}"
         )
 
     match = re.search(r"(\d+)x(\d+)", result.stdout.strip())
 
     if not match:
         raise RuntimeError(
-            "Could not read the video dimensions. "
-            "The source may not contain a video stream."
+            "Could not read video dimensions or find a video stream."
         )
 
     width = int(match.group(1))
     height = int(match.group(2))
 
-    log(f"Source video dimensions: {width}x{height}")
+    if width < 2 or height < 2:
+        raise RuntimeError("Invalid source video dimensions.")
 
+    log(f"Source dimensions: {width}x{height}")
     return width, height
+
+
+def get_profiles(source_height):
+    """Avoid duplicate or upscaled renditions."""
+
+    available = [
+        profile for profile in PROFILES
+        if profile["height"] <= source_height
+    ]
+
+    if available:
+        return available
+
+    # For a source smaller than 360p, create one source-sized rendition.
+    target_height = max(2, source_height - (source_height % 2))
+
+    return [{
+        "height": target_height,
+        "bitrate": "400k",
+        "maxrate": "500k",
+        "bufsize": "800k",
+        "bandwidth": 500000,
+    }]
 
 
 def encode_variant(
     source_file,
     output_dir,
     profile,
-    source_height,
 ):
-    target_height = min(profile["height"], source_height)
+    target_height = profile["height"]
+    name = f"{target_height}p"
 
-    # Keep output height even.
-    target_height = max(2, target_height - (target_height % 2))
-
-    name = f"{profile['height']}p"
     variant_dir = output_dir / name
     variant_dir.mkdir(parents=True, exist_ok=True)
 
     playlist = variant_dir / "index.m3u8"
     segment_pattern = variant_dir / "segment_%05d.ts"
 
-    scale_filter = f"scale=-2:min({target_height}\\,ih)"
+    scale_filter = f"scale=-2:{target_height}"
 
     command = [
         "ffmpeg",
@@ -316,35 +425,68 @@ def encode_variant(
 
     result = subprocess.run(
         command,
-        stdout=None,
-        stderr=None,
+        capture_output=True,
+        text=True,
         timeout=7200,
     )
 
     if result.returncode != 0:
         raise RuntimeError(
-            f"FFmpeg encoding failed for {name} "
-            f"(exit code {result.returncode})."
+            f"FFmpeg encoding failed for {name}: "
+            f"{result.stderr[-2500:]}"
         )
 
-    if not playlist.exists():
-        raise RuntimeError(
-            f"FFmpeg did not create the {name} playlist."
-        )
+    if not playlist.is_file() or playlist.stat().st_size == 0:
+        raise RuntimeError(f"{name} playlist was not created.")
 
     segments = list(variant_dir.glob("*.ts"))
 
     if not segments:
-        raise RuntimeError(
-            f"No HLS segments were created for {name}."
-        )
+        raise RuntimeError(f"No HLS segments were created for {name}.")
 
-    log(
-        f"{name} complete: "
-        f"{len(segments)} segments."
-    )
+    log(f"{name} complete: {len(segments)} segment(s).")
 
     return name, profile["bandwidth"]
+
+
+def validate_playlists(output_dir):
+    """Ensure every non-comment playlist reference exists locally."""
+
+    playlists = list(output_dir.rglob("*.m3u8"))
+
+    if not playlists:
+        raise RuntimeError("No HLS playlists were generated.")
+
+    for playlist in playlists:
+        content = playlist.read_text(encoding="utf-8")
+
+        if "#EXTM3U" not in content:
+            raise RuntimeError(
+                f"Invalid HLS playlist: {playlist.name}"
+            )
+
+        for line in content.splitlines():
+            reference = line.strip()
+
+            if not reference or reference.startswith("#"):
+                continue
+
+            if "://" in reference or reference.startswith("/"):
+                raise RuntimeError(
+                    "External or absolute playlist references are not allowed."
+                )
+
+            target = (playlist.parent / reference).resolve()
+
+            if not target.is_relative_to(output_dir.resolve()):
+                raise RuntimeError("Playlist reference escapes output folder.")
+
+            if not target.is_file() or target.stat().st_size == 0:
+                raise RuntimeError(
+                    f"Playlist references a missing file: {reference}"
+                )
+
+    log("Playlist references validated.")
 
 
 def create_master_playlist(output_dir, variants):
@@ -373,9 +515,9 @@ def upload_file(local_file, storage_path):
     encoded_path = quote(storage_path, safe="/")
     url = f"{STORAGE}/object/{BUCKET}/{encoded_path}"
 
-    if local_file.endswith(".m3u8"):
+    if local_file.suffix == ".m3u8":
         content_type = "application/vnd.apple.mpegurl"
-    elif local_file.endswith(".ts"):
+    elif local_file.suffix == ".ts":
         content_type = "video/mp2t"
     else:
         content_type = "application/octet-stream"
@@ -383,7 +525,7 @@ def upload_file(local_file, storage_path):
     headers = {
         **HEADERS,
         "Content-Type": content_type,
-        "x-upsert": "true",
+        "x-upsert": "false",
     }
 
     with open(local_file, "rb") as source:
@@ -396,46 +538,125 @@ def upload_file(local_file, storage_path):
 
     if not response.ok:
         raise RuntimeError(
-            f"Storage upload failed "
-            f"({response.status_code}): {response.text}"
+            f"Storage upload failed ({response.status_code}). "
+            f"Existing objects will not be overwritten. "
+            f"Response: {response.text[:1000]}"
         )
 
 
-def upload_hls_folder(output_dir, video_id):
-    base_path = f"hls/{video_id}"
-    files = sorted(
+def verify_uploaded_file(storage_path):
+    """Read the first available bytes to verify the stored object."""
+
+    encoded_path = quote(storage_path, safe="/")
+    url = f"{STORAGE}/object/{BUCKET}/{encoded_path}"
+
+    with requests.get(
+        url,
+        headers=HEADERS,
+        stream=True,
+        timeout=(30, 120),
+    ) as response:
+
+        if not response.ok:
+            raise RuntimeError(
+                f"Storage verification failed ({response.status_code}) "
+                f"for {storage_path}."
+            )
+
+        first_chunk = next(
+            response.iter_content(chunk_size=1),
+            b"",
+        )
+
+        if not first_chunk:
+            raise RuntimeError(
+                f"Uploaded Storage object is empty: {storage_path}"
+            )
+
+
+def upload_hls_folder(output_dir, video_id, run_folder):
+    base_path = f"hls/{video_id}/{run_folder}"
+
+    files = [
         path for path in output_dir.rglob("*")
         if path.is_file()
+    ]
+
+    # Upload segments first, variant playlists next, master playlist last.
+    files.sort(
+        key=lambda path: (
+            path.name == "master.m3u8",
+            path.suffix == ".m3u8",
+            path.as_posix(),
+        )
     )
 
-    log(f"Uploading {len(files)} HLS files to private Storage...")
+    if not files:
+        raise RuntimeError("There are no HLS files to upload.")
+
+    uploaded_paths = []
+
+    log(f"Uploading {len(files)} files to a new test-only folder...")
 
     for index, local_file in enumerate(files, start=1):
         relative_path = local_file.relative_to(output_dir).as_posix()
         storage_path = f"{base_path}/{relative_path}"
 
-        upload_file(str(local_file), storage_path)
+        upload_file(local_file, storage_path)
+        uploaded_paths.append(storage_path)
 
-        if index == 1 or index % 10 == 0 or index == len(files):
-            log(f"Uploaded {index}/{len(files)} files.")
+        log(f"Uploaded {index}/{len(files)} files.")
 
-    return f"{base_path}/master.m3u8"
+    log("Verifying uploaded HLS objects...")
+
+    for index, storage_path in enumerate(uploaded_paths, start=1):
+        verify_uploaded_file(storage_path)
+
+        if index == 1 or index == len(uploaded_paths):
+            log(f"Verified {index}/{len(uploaded_paths)} files.")
+
+    master_path = f"{base_path}/master.m3u8"
+
+    if master_path not in uploaded_paths:
+        raise RuntimeError("Master playlist was not uploaded.")
+
+    return master_path
+
+
+def make_run_folder():
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1").strip()
+
+    if not run_id:
+        run_id = f"manual-{time.time_ns()}"
+
+    safe_run_id = re.sub(r"[^A-Za-z0-9_-]", "-", run_id)
+    safe_attempt = re.sub(r"[^A-Za-z0-9_-]", "-", attempt)
+
+    return f"test-{safe_run_id}-{safe_attempt}"
 
 
 def process_video(video):
     video_id = video["id"]
-    title = video.get("title") or "Untitled"
+
+    if video_id != EXPECTED_TEST_VIDEO_ID:
+        raise RuntimeError("Safety stop: refusing to process this video.")
 
     log("----------------------------------------")
-    log(f"Processing: {title}")
-    log(f"Video ID: {video_id}")
+    log("Starting the approved MeoTube test video.")
+    log(f"Test video ID: {video_id}")
 
     if not claim_video(video_id):
-        log("Video was already claimed by another worker. Skipping.")
+        log("Test video was not claimable. Nothing was processed.")
         return
 
     try:
-        with tempfile.TemporaryDirectory(prefix="meotube_hls_") as temp:
+        run_folder = make_run_folder()
+
+        with tempfile.TemporaryDirectory(
+            prefix="meotube_hls_test_"
+        ) as temp:
+
             temp_dir = Path(temp)
             source_file = temp_dir / "original_video"
             output_dir = temp_dir / "hls_output"
@@ -450,27 +671,28 @@ def process_video(video):
 
             variants = []
 
-            for profile in PROFILES:
-                result = encode_variant(
-                    source_file,
-                    output_dir,
-                    profile,
-                    source_height,
+            for profile in get_profiles(source_height):
+                variants.append(
+                    encode_variant(
+                        source_file,
+                        output_dir,
+                        profile,
+                    )
                 )
-                variants.append(result)
 
             if not variants:
-                raise RuntimeError(
-                    "No HLS quality variants were generated."
-                )
+                raise RuntimeError("No HLS variants were generated.")
 
             create_master_playlist(output_dir, variants)
+            validate_playlists(output_dir)
 
             master_path = upload_hls_folder(
                 output_dir,
                 video_id,
+                run_folder,
             )
 
+            # Mark ready only after upload and remote verification succeed.
             update_video(
                 video_id,
                 {
@@ -484,13 +706,12 @@ def process_video(video):
                 },
             )
 
-            log("SUCCESS: HLS processing completed.")
+            log("SUCCESS: Test video HLS processing completed.")
             log(f"Master playlist: {master_path}")
 
     except Exception as error:
-        error_message = str(error)[:4000]
-
-        log(f"FAILED: {error_message}")
+        error_message = str(error)[:3000]
+        log(f"TEST FAILED: {error_message}")
 
         try:
             update_video(
@@ -500,10 +721,10 @@ def process_video(video):
                     "hls_error": error_message,
                 },
             )
-            log("Video status updated to failed.")
+            log("Test video status updated to failed.")
         except Exception as update_error:
             log(
-                "Could not update failed status: "
+                "Could not update test video failure status: "
                 f"{update_error}"
             )
 
@@ -511,35 +732,26 @@ def process_video(video):
 
 
 def main():
-    log("MeoTube HLS Worker starting...")
+    log("MeoTube restricted HLS test worker starting.")
     log(f"Supabase project: {SUPABASE_URL}")
     log(f"Private bucket: {BUCKET}")
+    log(f"Allowed test video: {EXPECTED_TEST_VIDEO_ID}")
 
     check_tools()
 
-    videos = get_queued_videos()
+    video = get_queued_test_video()
 
-    if not videos:
-        log("No queued videos. Worker finished.")
+    if video is None:
+        log("Safe stop: no eligible queued test video.")
         return
 
-    failures = 0
-
-    for video in videos:
-        try:
-            process_video(video)
-        except Exception as error:
-            failures += 1
-            log(f"Video processing error: {error}")
-
-    log(
-        f"Worker finished. "
-        f"Videos found: {len(videos)}, "
-        f"failures: {failures}"
-    )
-
-    if failures:
+    try:
+        process_video(video)
+    except Exception as error:
+        log(f"Test processing error: {error}")
         sys.exit(1)
+
+    log("Restricted test worker finished.")
 
 
 if __name__ == "__main__":
