@@ -31,10 +31,11 @@ RUN_ATTEMPT = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
 
 
 RENDITIONS = [
-    {"height": 1080, "width": 1920, "bitrate": "5000k"},
     {"height": 720, "width": 1280, "bitrate": "2800k"},
     {"height": 480, "width": 854, "bitrate": "1400k"},
     {"height": 360, "width": 640, "bitrate": "800k"},
+    {"height": 240, "width": 426, "bitrate": "400k"},
+    {"height": 144, "width": 256, "bitrate": "220k"},
 ]
 
 
@@ -82,6 +83,7 @@ def get_queued_videos(supabase):
         .eq("status", "approved")
         .eq("moderation_status", "clear")
         .eq("copyright_status", "clear")
+        .order("created_at", desc=False)
         .limit(20)
         .execute()
     )
@@ -192,13 +194,15 @@ def probe_video(source):
 
 def select_renditions(source_height):
     selected = [
-        rendition
+        dict(rendition)
         for rendition in RENDITIONS
         if rendition["height"] <= source_height
     ]
 
     if not selected:
-        selected = [RENDITIONS[-1]]
+        raise RuntimeError(
+            "Source video is below 144p; refusing to upscale it."
+        )
 
     return selected
 
@@ -222,8 +226,12 @@ def encode_hls(source, output_dir, renditions):
             "-map", "0:a:0?",
             "-vf",
             (
-                f"scale=w={width}:h={height}:"
-                "force_original_aspect_ratio=decrease"
+                (
+                f"scale=w='min({width},iw)':"
+                f"h='min({height},ih)':"
+                "force_original_aspect_ratio=decrease:"
+                "force_divisible_by=2"
+            )
             ),
             "-c:v", "libx264",
             "-preset", "veryfast",
@@ -277,6 +285,12 @@ def encode_hls(source, output_dir, renditions):
                     f"Missing segment: {segment}"
                 )
 
+        actual_width, actual_height = probe_video(
+            output_dir / segments[0]
+        )
+        rendition["actual_width"] = actual_width
+        rendition["actual_height"] = actual_height
+
     create_master_playlist(output_dir, renditions)
 
 
@@ -289,10 +303,12 @@ def create_master_playlist(output_dir, renditions):
     for rendition in renditions:
         height = rendition["height"]
         bitrate = int(rendition["bitrate"][:-1]) * 1000
+        width = rendition["actual_width"]
+        actual_height = rendition["actual_height"]
 
         lines.append(
             f"#EXT-X-STREAM-INF:BANDWIDTH={bitrate},"
-            f"RESOLUTION={rendition['width']}x{height}"
+            f"RESOLUTION={width}x{actual_height}"
         )
 
         lines.append(f"{height}p.m3u8")
