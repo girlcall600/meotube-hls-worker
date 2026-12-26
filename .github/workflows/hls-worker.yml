@@ -2,6 +2,9 @@
 name: MeoTube HLS Auto Worker
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -14,7 +17,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-worker:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check worker syntax
+        run: python -m py_compile worker.py
+
   process-queued-videos:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
