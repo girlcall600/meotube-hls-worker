@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit, unquote
 
 from supabase import create_client
@@ -24,6 +24,12 @@ VIDEO_BUCKET = os.environ.get(
 
 MAX_VIDEOS_PER_RUN = int(
     os.environ.get("MAX_VIDEOS_PER_RUN", "5")
+)
+MAX_HLS_ATTEMPTS = int(
+    os.environ.get("MAX_HLS_ATTEMPTS", "5")
+)
+STALE_PROCESSING_MINUTES = int(
+    os.environ.get("STALE_PROCESSING_MINUTES", "90")
 )
 
 RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
@@ -51,6 +57,12 @@ def require_environment():
     if MAX_VIDEOS_PER_RUN < 1:
         raise RuntimeError("MAX_VIDEOS_PER_RUN must be at least 1.")
 
+    if MAX_HLS_ATTEMPTS < 1:
+        raise RuntimeError("MAX_HLS_ATTEMPTS must be at least 1.")
+
+    if STALE_PROCESSING_MINUTES < 1:
+        raise RuntimeError("STALE_PROCESSING_MINUTES must be at least 1.")
+
 
 def run_command(command):
     result = subprocess.run(
@@ -71,12 +83,96 @@ def run_command(command):
     return result.stdout
 
 
+def sweep_and_recover_queue(supabase):
+    eligible = (
+        supabase.table("videos")
+        .update({
+            "hls_status": "queued",
+            "hls_error": None,
+        })
+        .eq("hls_status", "not_started")
+        .eq("is_short", False)
+        .eq("status", "approved")
+        .eq("moderation_status", "clear")
+        .eq("copyright_status", "clear")
+        .execute()
+    )
+
+    now = datetime.now(timezone.utc)
+    retry_delays = {1: 5, 2: 15, 3: 30, 4: 60}
+    retried = 0
+
+    for attempt, delay_minutes in retry_delays.items():
+        cutoff = (now - timedelta(minutes=delay_minutes)).isoformat()
+        result = (
+            supabase.table("videos")
+            .update({"hls_status": "queued"})
+            .eq("hls_status", "failed")
+            .eq("hls_attempt_count", attempt)
+            .lt("hls_last_attempt_at", cutoff)
+            .eq("is_short", False)
+            .eq("status", "approved")
+            .eq("moderation_status", "clear")
+            .eq("copyright_status", "clear")
+            .execute()
+        )
+        retried += len(result.data or [])
+
+    stale_cutoff = (
+        now - timedelta(minutes=STALE_PROCESSING_MINUTES)
+    ).isoformat()
+
+    recovered = (
+        supabase.table("videos")
+        .update({
+            "hls_status": "queued",
+            "hls_error": "Recovered automatically after a worker timeout.",
+        })
+        .eq("hls_status", "processing")
+        .lt("hls_last_attempt_at", stale_cutoff)
+        .lt("hls_attempt_count", MAX_HLS_ATTEMPTS)
+        .eq("is_short", False)
+        .eq("status", "approved")
+        .eq("moderation_status", "clear")
+        .eq("copyright_status", "clear")
+        .execute()
+    )
+
+    exhausted = (
+        supabase.table("videos")
+        .update({
+            "hls_status": "failed",
+            "hls_error": (
+                "Worker stopped during the final allowed attempt. "
+                "Admin review is required."
+            ),
+        })
+        .eq("hls_status", "processing")
+        .lt("hls_last_attempt_at", stale_cutoff)
+        .gte("hls_attempt_count", MAX_HLS_ATTEMPTS)
+        .eq("is_short", False)
+        .eq("status", "approved")
+        .eq("moderation_status", "clear")
+        .eq("copyright_status", "clear")
+        .execute()
+    )
+
+    print(
+        "Queue maintenance: "
+        f"newly queued={len(eligible.data or [])}, "
+        f"retries released={retried}, "
+        f"stale jobs recovered={len(recovered.data or [])}, "
+        f"exhausted stale jobs={len(exhausted.data or [])}"
+    )
+
+
 def get_queued_videos(supabase):
     result = (
         supabase.table("videos")
         .select(
             "id,user_id,title,video_url,is_short,status,"
-            "moderation_status,copyright_status,hls_status"
+            "moderation_status,copyright_status,hls_status,"
+            "hls_attempt_count"
         )
         .eq("hls_status", "queued")
         .eq("is_short", False)
@@ -91,15 +187,20 @@ def get_queued_videos(supabase):
     return result.data or []
 
 
-def claim_video(supabase, video_id):
+def claim_video(supabase, video):
+    video_id = video["id"]
+    attempt_count = int(video.get("hls_attempt_count") or 0)
     result = (
         supabase.table("videos")
         .update({
             "hls_status": "processing",
             "hls_error": None,
+            "hls_attempt_count": attempt_count + 1,
+            "hls_last_attempt_at": datetime.now(timezone.utc).isoformat(),
         })
         .eq("id", video_id)
         .eq("hls_status", "queued")
+        .eq("hls_attempt_count", attempt_count)
         .eq("is_short", False)
         .eq("status", "approved")
         .eq("moderation_status", "clear")
@@ -119,7 +220,7 @@ def get_next_video(supabase):
         if not video_id:
             continue
 
-        if claim_video(supabase, video_id):
+        if claim_video(supabase, video):
             print(
                 f"Claimed video: {video_id} - "
                 f"{video.get('title', '')}"
@@ -533,6 +634,9 @@ def main():
         f"Maximum videos in this run: "
         f"{MAX_VIDEOS_PER_RUN}"
     )
+    print(f"Maximum attempts per video: {MAX_HLS_ATTEMPTS}")
+
+    sweep_and_recover_queue(supabase)
 
     while processed < MAX_VIDEOS_PER_RUN:
         video = get_next_video(supabase)
